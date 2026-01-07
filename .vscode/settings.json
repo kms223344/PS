@@ -1,0 +1,21 @@
+{
+    "C_Cpp.default.cppStandard": "c++20",
+    "C_Cpp.default.compilerPath": "g++",
+    "cSpell.words": [
+        "forr",
+        "getll",
+        "inta"
+    ],
+    "C_Cpp.default.includePath": [
+        "lib",
+        "ac-library"
+    ],
+    "files.associations": {
+        "Automata": "cpp",
+        "AutomataBase": "cpp",
+        "convolution": "cpp",
+        "temp": "cpp",
+        "random": "cpp",
+        "algorithm": "cpp"
+    },
+}

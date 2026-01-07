@@ -1,0 +1,9 @@
+/archives/
+
+temp
+.PS
+
+*.cpp
+!lib/*.cpp
+
+.DS_Store

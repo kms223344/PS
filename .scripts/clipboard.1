@@ -1,0 +1,35 @@
+#!/bin/bash
+
+# ==========================================
+# code-server/TMUX 환경을 위한 클립보드 복사 도구
+# 사용법: 
+#   echo "hello" | ./clipboard
+#   ./clipboard <<< "hello"
+#   ./expand main | ./clipboard
+# ==========================================
+
+# 1. Stdin(표준 입력)으로 들어온 모든 데이터를 변수에 저장
+input_data=$(cat)
+
+# 데이터가 비어있으면 종료
+if [[ -z "$input_data" ]]; then
+    exit 0
+fi
+
+# 2. Base64 인코딩
+# code-server는 Linux 기반이므로 GNU base64의 -w0 (줄바꿈 없음) 옵션 사용
+# 만약 Mac 로컬에서 테스트한다면 -w0을 제거해야 함
+if base64 --help 2>&1 | grep -q "wrap"; then
+    # GNU Coreutils (Linux Standard)
+    b64_data=$(echo -n "$input_data" | base64 -w 0)
+else
+    # BSD/Mac or others
+    b64_data=$(echo -n "$input_data" | base64)
+fi
+
+# 3. OSC 52 시퀀스 전송
+# \033]52;c;{BASE64}\a  형식
+printf "\033]52;c;%s\a" "$b64_data"
+
+# 4. 사용자 피드백 (stderr로 출력하여 파이프 흐름 방해 안 함)
+echo "[Copied to local clipboard via OSC 52]" >&2
