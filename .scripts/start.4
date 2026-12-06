@@ -1,100 +1,296 @@
 #!/bin/bash
 # version 4.0
+#
+# Usage: <script> [options] <name>   (compiles and runs <name>.cpp)
+#
+#   -u          use $HOME/.PS instead of ./.PS as the work directory
+#   -y          run a cached binary without asking
+#   -m MODE     build mode (default: debug)
+#                 debug : ASan + UBSan + _GLIBCXX_ASSERTIONS
+#                 ub    : UBSan + _GLIBCXX_ASSERTIONS (no ASan, like contest sites)
+#                 fast  : no sanitizers (use this for timing)
+#   -I DIR      add an include directory (repeatable)
+#   -i FILE     stdin file (default: <name>.in if it exists, else the terminal)
+#   -o FILE     expected output file (default: <name>.out if it exists)
+#   -t SEC      time limit (kills the program after SEC seconds)
+#   -r          show raw stderr (do not shorten libstdc++ assertion messages)
+#   -p          do not use the precompiled header
+#   -h          show this help
+#
+# .PS only accumulates: nothing in it is ever deleted by this script.
+#   src/<name>-<YYMMDDHHMMSS>.cpp : copy of the source at every run
+#   srcmd5/<md5>.cpp              : source for the binary objmd5/<md5>
 
-# BASE : 0 -> executed directory (default)
-# BASE : 1 -> home directory
+set -o pipefail
+
 BASE=0
 YES=0
-USER_INCLUDES=""
+MODE=debug
+RAW=0
+USE_PCH=1
+TLIMIT=""
+INPUT=""
+EXPECT=""
+USER_INCLUDES=()
 
-while getopts "uyI:" flag; do
+usage() {
+  sed -n '3,/^[^#]/p' "$0" | sed -e '/^[^#]/d' -e 's/^# \{0,1\}//' -e "s/<script>/$(basename "$0")/"
+}
+
+while getopts "uym:I:i:o:t:rph" flag; do
   case "$flag" in
     u) BASE=1 ;;
     y) YES=1 ;;
-    I) USER_INCLUDES="$USER_INCLUDES -I$OPTARG" ;;
-    \?) usage; exit -1 ;;
+    m) MODE="$OPTARG" ;;
+    I) USER_INCLUDES+=("-I$OPTARG") ;;
+    i) INPUT="$OPTARG" ;;
+    o) EXPECT="$OPTARG" ;;
+    t) TLIMIT="$OPTARG" ;;
+    r) RAW=1 ;;
+    p) USE_PCH=0 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
   esac
 done
-
 shift $((OPTIND - 1))
 
-if [ $# -eq 1 ]; then
-  echo ${!1}
-fi
-
+# ---------------------------------------------------------------- paths
 if [ $BASE -eq 0 ]; then
-  path="${PWD}/.PS"
+  path="$PWD/.PS"
 else
   path="$HOME/.PS"
 fi
-
 path_warning="$path/warning"
 path_obj="$path/obj"
 path_objmd5="$path/objmd5"
+path_src="$path/src"
+path_srcmd5="$path/srcmd5"
 path_output="$path/output.txt"
+path_stderr="$path/stderr.txt"
+path_pch_root="$path/pch"
 
-mkdir -p $path_warning
-mkdir -p $path_obj
-mkdir -p $path_objmd5
+mkdir -p "$path_warning" "$path_obj" "$path_objmd5" "$path_src" "$path_srcmd5"
+RUN_TIME=$(date +%y%m%d%H%M%S)
 
-if [ -f "$1.cpp" ] && [ ! -z "$1.cpp" ]; then
-  md5=`md5sum $1.cpp | cut -f1 -d' '`
-
-  name=`basename $1`
-  echo "$1.cpp : File Exist!"
-  echo "md5: $md5"
-
-  if [ -e "$path_objmd5/$md5" ]; then
-        if [ $YES -eq 0 ]; then
-                read -p "There's excutable file with same md5. Will you excute this?(Y/n) " yesno
-        fi
-
-    if [ -z "$yesno" ] || [[ $yesno =~ [yY] ]] || [[ $yesno =~ [yY][eE][sS] ]]; then
-      echo -e "---------------- \"$1.cpp(?)\" Standard Input ----------------"
-      "$path_objmd5/$md5" > $path_output; ret=$?
-      echo -e "\n-------------------- \"$1.cpp(?)\" output --------------------"
-      cat $path_output
-      echo -e "\n----------------------- \"$1.cpp(?)\" ------------------------"
-
-      exit 0
-    fi
-  fi
-
-  # copt="g++ $1.cpp -Ilib -Iac-library -fsanitize=undefined,address -o $path_obj/$1 -O2 -lm -Wall -std=c++2a -DDEBUG -Wno-unused-result"
-  copt="g++ $1.cpp $USER_INCLUDES -fsanitize=undefined,address -o $path_obj/$1 -O2 -lm -Wall -std=c++2a -DDEBUG -Wno-unused-result"
-
-  echo "Now Compiling..."
-
-  echo "## Name of Source File : $1.cpp" > "$path_warning/$1"
-  echo "## MD5 of Source File  : $md5" >> "$path_warning/$1"
-  echo "## Compile command     : $copt" >> "$path_warning/$1"
-  ctime=`date +%y%m%d%H%M%S`; echo "## Compile start time  : $ctime" >> "$path_warning/$1"
-
-  `$copt 2> $path/latest`; res=$?
-  echo -e "## Compile end time    : $(date +%y%m%d%H%M%S)\n" >> "$path_warning/$1"
-  cat "$path/latest" >> "$path_warning/$1"
-
-  echo "Compile Finished!"
-
-  cat "$path_warning/$1"
-
-  if [ $res -eq 0 ]; then
-    cp "$path_obj/$1" "$path_objmd5/$md5"
-
-    echo   -e "---------------- \"$1.cpp\" Standard Input ----------------"
-    "$path_obj/$1" > $path_output; ret=$?
-    echo -e "\n-------------------- \"$1.cpp\" output --------------------"
-    cat $path_output
-    echo -e "\n----------------------- \"$1.cpp\" ------------------------"
-    echo -e "\nProgram returned with $ret"
-    echo -e "Excutable File : $path_obj/$1\n"
-  else
-    echo "Compile Failed!"
-  fi
-elif [ -z "$1" ]; then
-  echo "No string is given!"
-else
-  echo "There's no such file!"
+# ---------------------------------------------------------------- input check
+if [ $# -ne 1 ] || [ -z "$1" ]; then
+  echo "No source name is given!"
+  usage
+  exit 1
 fi
 
-exit 0
+src="$1.cpp"
+name=$(basename "$1")
+
+if [ ! -f "$src" ]; then
+  echo "There's no such file! ($src)"
+  exit 1
+fi
+
+if [ -z "$INPUT" ] && [ -f "$1.in" ]; then INPUT="$1.in"; fi
+if [ -z "$EXPECT" ] && [ -f "$1.out" ]; then EXPECT="$1.out"; fi
+if [ -n "$INPUT" ] && [ ! -f "$INPUT" ]; then echo "No such input file: $INPUT"; exit 1; fi
+if [ -n "$EXPECT" ] && [ ! -f "$EXPECT" ]; then echo "No such expected-output file: $EXPECT"; exit 1; fi
+
+# ---------------------------------------------------------------- flags
+# CXXFLAGS must be identical for the PCH and the real compile.
+CXXFLAGS=(-std=c++2a -O2 -Wall -Wno-unused-result -DDEBUG)
+case "$MODE" in
+  debug) CXXFLAGS+=(-fsanitize=undefined,address -D_GLIBCXX_ASSERTIONS) ;;
+  ub)    CXXFLAGS+=(-fsanitize=undefined -D_GLIBCXX_ASSERTIONS) ;;
+  fast)  ;;
+  *) echo "Unknown mode: $MODE (debug | ub | fast)"; exit 1 ;;
+esac
+LDFLAGS=(-lm)
+CXX_VERSION=$(g++ --version | head -n 1)
+
+# ---------------------------------------------------------------- PCH
+PCH_FLAGS=()
+if [ $USE_PCH -eq 1 ]; then
+  pch_hash=$(printf '%s\n' "$CXX_VERSION" "${CXXFLAGS[@]}" | md5sum | cut -d' ' -f1)
+  pch_dir="$path_pch_root/$pch_hash"
+  pch_gch="$pch_dir/bits/stdc++.h.gch"
+  if [ ! -f "$pch_gch" ]; then
+    echo "Building precompiled header for mode '$MODE' (first time only)..."
+    mkdir -p "$pch_dir/bits"
+    echo '#include_next <bits/stdc++.h>' > "$pch_dir/bits/stdc++.h"
+    tmp_gch="$pch_gch.tmp.$$"
+    if g++ "${CXXFLAGS[@]}" -x c++-header "$pch_dir/bits/stdc++.h" -o "$tmp_gch" 2> "$pch_dir/build.log"; then
+      mv -f "$tmp_gch" "$pch_gch"
+    else
+      rm -f "$tmp_gch"
+      echo "PCH build failed; continuing without it (log: $pch_dir/build.log)"
+    fi
+  fi
+  [ -f "$pch_gch" ] && PCH_FLAGS=(-I"$pch_dir" -Winvalid-pch)
+fi
+
+# ---------------------------------------------------------------- cache key
+# source + local headers it includes + flags + compiler version
+deps=$(g++ -MM "${CXXFLAGS[@]}" "${USER_INCLUDES[@]}" "$src" 2>/dev/null \
+       | sed -e 's/^[^:]*://' -e 's/\\$//' | tr ' ' '\n' | sed '/^$/d')
+[ -z "$deps" ] && deps="$src"
+md5=$( { printf '%s\n' "$CXX_VERSION" "${CXXFLAGS[@]}" "${LDFLAGS[@]}" "${USER_INCLUDES[@]}"
+         while IFS= read -r f; do cat "$f"; done <<< "$deps"; } | md5sum | cut -d' ' -f1)
+
+echo "$src : File Exist! (mode: $MODE)"
+echo "md5: $md5"
+
+# ---------------------------------------------------------------- source archive
+# keep everything: never overwrite, never delete
+src_copy="$path_src/$name-$RUN_TIME.cpp"
+n=1
+while [ -e "$src_copy" ]; do src_copy="$path_src/$name-$RUN_TIME-$n.cpp"; n=$((n + 1)); done
+cp "$src" "$src_copy"
+[ -e "$path_srcmd5/$md5.cpp" ] || cp "$src" "$path_srcmd5/$md5.cpp"
+echo "Source saved: $src_copy"
+
+# ---------------------------------------------------------------- helpers
+# Shorten libstdc++ assertion lines, e.g.
+#   /usr/include/c++/13/bits/stl_vector.h:1128: constexpr std::vector<...>::reference
+#   std::vector<...>::operator[](size_type) [with ...]: Assertion '__n < this->size()' failed.
+# becomes
+#   stl_vector.h:1128: std::vector::operator[](size_type): Assertion '__n < this->size()' failed.
+filter_stderr() {
+  if [ $RAW -eq 1 ]; then cat; return; fi
+  awk '{
+    if (match($0, /: Assertion .* failed\.$/) && match($0, /^[^ ]+:[0-9]+: /)) {
+      loc = substr($0, 1, RLENGTH - 2)
+      n = split(loc, parts, "/"); loc = parts[n]
+      rest = substr($0, RLENGTH + 1)
+      a = index(rest, ": Assertion ")
+      func_ = substr(rest, 1, a - 1); tail = substr(rest, a)
+      sub(/ \[with .*\]$/, "", func_)
+      while (gsub(/<[^<>]*>/, "", func_)) ;
+      p = index(func_, "(")
+      if (p > 0) {
+        pre = substr(func_, 1, p - 1)
+        s = 0; for (i = 1; i <= length(pre); i++) if (substr(pre, i, 1) == " ") s = i
+        func_ = substr(func_, s + 1)
+      }
+      print loc ": " func_ tail
+      fflush()
+    } else { print; fflush() }
+  }'
+}
+
+now() { echo "${EPOCHREALTIME/./}"; }   # microseconds
+
+# run_program <executable> <label>
+run_program() {
+  local exe="$1" label="$2"
+  local cmd=() ret t0 t1 interrupted=0
+
+  [ -n "$TLIMIT" ] && cmd+=(timeout --foreground -k 1 "$TLIMIT")
+  local timefile="$path/time.txt"
+  local have_time=0
+  if [ -x /usr/bin/time ]; then have_time=1; cmd=(/usr/bin/time -f '%M' -o "$timefile" "${cmd[@]}"); fi
+  cmd+=("$exe")
+
+  if [ -n "$INPUT" ]; then
+    echo -e "---------------- \"$label\" Standard Input ($INPUT) ----------------"
+  else
+    echo -e "---------------- \"$label\" Standard Input ----------------"
+  fi
+
+  # stderr goes through a FIFO so the filter can be waited for explicitly
+  local fifo="${TMPDIR:-/tmp}/start-stderr.$$.fifo"   # temp pipe, kept out of .PS
+  rm -f "$fifo"; mkfifo "$fifo"
+  tee "$path_stderr" < "$fifo" | filter_stderr >&2 &
+  local filter_pid=$!
+
+  trap 'interrupted=1' INT
+  t0=$(now)
+  {
+    if [ -n "$INPUT" ]; then
+      "${cmd[@]}" < "$INPUT" 2> "$fifo" > "$path_output"
+    else
+      "${cmd[@]}" 2> "$fifo" > "$path_output"
+    fi
+    ret=$?
+  } 2>/dev/null      # hides bash's own "Aborted" job message, not the program's stderr
+  t1=$(now)
+  wait "$filter_pid" 2>/dev/null   # let the stderr filter finish printing
+  trap - INT
+  rm -f "$fifo"
+
+  echo -e "\n-------------------- \"$label\" output --------------------"
+  cat "$path_output"
+  echo -e "\n----------------------- \"$label\" ------------------------"
+
+  local ms=$(( (t1 - t0) / 1000 ))
+  local note=""
+  [ "$MODE" != fast ] && note=" (sanitizers on: rough number, use -m fast to measure)"
+  if [ $have_time -eq 1 ] && [ -s "$timefile" ]; then
+    echo "Time: ${ms} ms, Memory: $(tail -n 1 "$timefile") KB$note"
+  else
+    echo "Time: ${ms} ms$note"
+  fi
+
+  if [ $interrupted -eq 1 ]; then
+    echo "Program was interrupted (Ctrl-C)"
+    ret=130
+  elif [ -n "$TLIMIT" ] && [ $ret -eq 124 ]; then
+    echo "Time limit exceeded (${TLIMIT}s)"
+  elif [ $ret -gt 128 ] && [ $ret -lt 160 ]; then
+    echo "Program returned with $ret (killed by SIG$(kill -l $((ret - 128))))"
+  else
+    echo "Program returned with $ret"
+  fi
+
+  if [ -n "$EXPECT" ] && [ $ret -eq 0 ]; then
+    if diff -q -Z -B "$path_output" "$EXPECT" > /dev/null; then
+      echo "Result: OK (matches $EXPECT)"
+    else
+      echo "Result: WRONG (differs from $EXPECT)"
+      diff -Z -B "$path_output" "$EXPECT" | head -n 20
+      ret=2
+    fi
+  fi
+  return $ret
+}
+
+# ---------------------------------------------------------------- cached run
+if [ -e "$path_objmd5/$md5" ]; then
+  yesno=""
+  if [ $YES -eq 0 ]; then
+    read -r -p "There's an executable built from the same source and flags. Run it? (Y/n) " yesno
+  fi
+  if [[ "$yesno" =~ ^([yY]|[yY][eE][sS])?$ ]]; then
+    touch "$path_objmd5/$md5"
+    run_program "$path_objmd5/$md5" "$src(cached)"
+    exit $?
+  fi
+fi
+
+# ---------------------------------------------------------------- compile
+copt=(g++ "$src" "${PCH_FLAGS[@]}" "${USER_INCLUDES[@]}" "${CXXFLAGS[@]}" -o "$path_obj/$name" "${LDFLAGS[@]}")
+
+echo "Now Compiling..."
+{
+  echo "## Name of Source File : $src"
+  echo "## MD5 of Source+Flags : $md5"
+  echo "## Compile command     : ${copt[*]}"
+  echo "## Compile start time  : $(date +%y%m%d%H%M%S)"
+} > "$path_warning/$name"
+
+c0=$(now)
+"${copt[@]}" 2> "$path/latest"; res=$?
+c1=$(now)
+
+echo -e "## Compile end time    : $(date +%y%m%d%H%M%S) ($(( (c1 - c0) / 1000 )) ms)\n" >> "$path_warning/$name"
+cat "$path/latest" >> "$path_warning/$name"
+
+echo "Compile Finished!"
+cat "$path_warning/$name"
+
+if [ $res -ne 0 ]; then
+  echo "Compile Failed!"
+  exit 1
+fi
+
+cp "$path_obj/$name" "$path_objmd5/$md5"
+run_program "$path_obj/$name" "$src"
+ret=$?
+echo -e "Executable File : $path_obj/$name\n"
+exit $ret
